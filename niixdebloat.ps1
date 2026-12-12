@@ -340,6 +340,126 @@ $script:WorkDir         = $null
 $script:DefenderExcluded = $false
 $script:DriverExportDir = $null
 
+$script:OscdimgUrl    = 'https://msdl.microsoft.com/download/symbols/oscdimg.exe/688CABB065000/oscdimg.exe'
+$script:OscdimgSha256 = '2000160B2C5044691B2F9A0AC308E5207F273D4880A572457AF16D05886BA861'
+$script:OscdimgCache  = Join-Path $env:ProgramFiles 'niix-debloat\oscdimg.exe'
+
+function Test-UsableFile {
+    param([string]$Path)
+    if (-not $Path) { return $false }
+    try {
+        $fs = [System.IO.File]::OpenRead($Path)
+        try { return ($fs.Length -gt 0) } finally { $fs.Dispose() }
+    } catch {
+        return $false
+    }
+}
+
+function Test-OscdimgHash {
+    param([string]$Path)
+    try {
+        $hash = (Get-FileHash -LiteralPath $Path -Algorithm SHA256 -ErrorAction Stop).Hash
+        return ($hash -eq $script:OscdimgSha256)
+    } catch {
+        return $false
+    }
+}
+
+function Find-Oscdimg {
+    $arch  = switch ($env:PROCESSOR_ARCHITECTURE) { 'ARM64' { 'arm64' } 'x86' { 'x86' } default { 'amd64' } }
+    $found = [System.Collections.Generic.List[string]]::new()
+    $cmd = Get-Command 'oscdimg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($cmd) { $found.Add($cmd.Source) }
+    foreach ($kits in @("${env:ProgramFiles(x86)}\Windows Kits", "$env:ProgramFiles\Windows Kits")) {
+        if ($kits -and (Test-Path -LiteralPath $kits)) {
+            Get-ChildItem -LiteralPath $kits -Recurse -Filter 'oscdimg.exe' -File -ErrorAction SilentlyContinue |
+                Where-Object { $_.DirectoryName -match "\\$arch\\Oscdimg$" } |
+                ForEach-Object { $found.Add($_.FullName) }
+        }
+    }
+    $wingetRoots = [System.Collections.Generic.List[string]]::new()
+    foreach ($base in @($env:ProgramFiles, ${env:ProgramFiles(x86)}, $env:LOCALAPPDATA)) {
+        if (-not $base) { continue }
+        $root = if ($base -eq $env:LOCALAPPDATA) { Join-Path $base 'Microsoft\WinGet' } else { Join-Path $base 'WinGet' }
+        if (-not $wingetRoots.Contains($root)) { $wingetRoots.Add($root) }
+    }
+    foreach ($wg in $wingetRoots) {
+        $pkgs = Join-Path $wg 'Packages'
+        if (Test-Path -LiteralPath $pkgs) {
+            $all  = @(Get-ChildItem -LiteralPath $pkgs -Recurse -Filter 'oscdimg.exe' -File -ErrorAction SilentlyContinue |
+                      Where-Object { $_.FullName -match 'Microsoft\.OSCDIMG' })
+            $pref = @($all | Where-Object { $_.FullName -match "\\$arch\\" })
+            foreach ($f in ($pref + $all)) { $found.Add($f.FullName) }
+        }
+        $link = Join-Path $wg 'Links\oscdimg.exe'
+        if (Test-Path -LiteralPath $link) { $found.Add($link) }
+    }
+    if ((Test-UsableFile $script:OscdimgCache) -and (Test-OscdimgHash $script:OscdimgCache)) {
+        $found.Add($script:OscdimgCache)
+    }
+    $found | Where-Object { Test-UsableFile $_ } | Select-Object -First 1
+}
+
+function Install-OscdimgWinget {
+    $winget = Get-Command 'winget.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+    if (-not $winget) {
+        Write-Warn "winget is not available in this session."
+        return
+    }
+    Write-Body "Installing the latest oscdimg machine-wide via winget..."
+    try {
+        & $winget.Source install -e --id Microsoft.OSCDIMG --source winget --scope machine --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
+        if ($LASTEXITCODE -ne 0) {
+            Write-Warn ("winget returned 0x{0:X8}." -f $LASTEXITCODE)
+        }
+    } catch {
+        Write-Warn "winget could not be started: $($_.Exception.Message)"
+    }
+}
+
+function Install-OscdimgDirect {
+    Write-Body "Downloading oscdimg.exe directly from Microsoft (SHA-256 verified)..."
+    $dir = Split-Path -Parent $script:OscdimgCache
+    $tmp = Join-Path $dir ('oscdimg_' + [guid]::NewGuid().ToString('N') + '.tmp')
+    try {
+        New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop | Out-Null
+        if ([Net.ServicePointManager]::SecurityProtocol -ne 0) {
+            [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        }
+        $wc = [System.Net.WebClient]::new()
+        try {
+            $wc.Headers['User-Agent'] = 'niixdebloat'
+            if ($wc.Proxy) { $wc.Proxy.Credentials = [System.Net.CredentialCache]::DefaultNetworkCredentials }
+            $wc.DownloadFile($script:OscdimgUrl, $tmp)
+        } finally {
+            $wc.Dispose()
+        }
+        if (-not (Test-OscdimgHash $tmp)) {
+            throw "the downloaded file failed SHA-256 verification and was discarded."
+        }
+        Move-Item -LiteralPath $tmp -Destination $script:OscdimgCache -Force -ErrorAction Stop
+    } catch {
+        $msg = $_.Exception.Message
+        if ($_.Exception.InnerException) { $msg = $_.Exception.InnerException.Message }
+        Write-Warn "Direct download failed: $msg"
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Resolve-Oscdimg {
+    $path = Find-Oscdimg
+    if ($path) { return $path }
+    Write-Body "oscdimg not found -- installing it now..."
+    Install-OscdimgWinget
+    $path = Find-Oscdimg
+    if ($path) { return $path }
+    Install-OscdimgDirect
+    Find-Oscdimg
+}
+
+$script:OscdimgMissing = "oscdimg.exe not found and could not be installed automatically. Install the Windows ADK Deployment Tools (https://learn.microsoft.com/windows-hardware/get-started/adk-install), then run this script again."
+
 function Invoke-Cleanup {
     if ($script:LoadedHives.Count -gt 0) {
         try { Dismount-OfflineHives } catch { Write-Warn "$_" }
@@ -426,6 +546,13 @@ if ($_freeGB -lt 25) {
     Close-ProgressLine
     if ("$(Read-Host '  Continue anyway? [y/N]')" -notmatch '^[Yy]') { throw "Aborted: not enough free disk space." }
 }
+
+Write-Title "PREFLIGHT -- Locating oscdimg.exe..."
+Show-Progress "Searching for oscdimg.exe..." 50
+$oscdimg = Resolve-Oscdimg
+if (-not $oscdimg) { throw $script:OscdimgMissing }
+Show-Progress "oscdimg.exe found." 100 -Done
+Write-Body $oscdimg
 
 Write-Title "STEP 0 -- Driver options..."
 Write-Body "Add this PC's current drivers to the ISO? Useful if the target machine is"
@@ -1033,49 +1160,11 @@ Export-WindowsImage -SourceImagePath $workWim -SourceIndex 1 `
 Remove-Item -LiteralPath $workWim -Force
 Show-Progress "Single-edition install.wim ready." 100 -Done
 
-Write-Title "STEP 9 -- Locating oscdimg.exe..."
-
-function Find-Oscdimg {
-    $arch = switch ($env:PROCESSOR_ARCHITECTURE) { 'ARM64' { 'arm64' } 'x86' { 'x86' } default { 'amd64' } }
-    $found = [System.Collections.Generic.List[string]]::new()
-    $cmd = Get-Command 'oscdimg.exe' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
-    if ($cmd) { $found.Add($cmd.Source) }
-    foreach ($kits in @("${env:ProgramFiles(x86)}\Windows Kits", "$env:ProgramFiles\Windows Kits")) {
-        if ($kits -and (Test-Path -LiteralPath $kits)) {
-            Get-ChildItem -LiteralPath $kits -Recurse -Filter 'oscdimg.exe' -File -ErrorAction SilentlyContinue |
-                Where-Object { $_.DirectoryName -match "\\$arch\\Oscdimg$" } |
-                ForEach-Object { $found.Add($_.FullName) }
-        }
-    }
-    $wg = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet'
-    $link = Join-Path $wg 'Links\oscdimg.exe'
-    if (Test-Path -LiteralPath $link) { $found.Add($link) }
-    $pkgs = Join-Path $wg 'Packages'
-    if (Test-Path -LiteralPath $pkgs) {
-        $all = @(Get-ChildItem -LiteralPath $pkgs -Recurse -Filter 'oscdimg.exe' -File -ErrorAction SilentlyContinue |
-                 Where-Object { $_.FullName -match 'Microsoft\.OSCDIMG' })
-        $pref = @($all | Where-Object { $_.FullName -match "\\$arch\\" })
-        foreach ($f in ($pref + $all)) { $found.Add($f.FullName) }
-    }
-    $found | Where-Object { $_ -and (Test-Path -LiteralPath $_) } | Select-Object -First 1
-}
-
-Show-Progress "Searching for oscdimg.exe..." 50
-$oscdimg = Find-Oscdimg
-if (-not $oscdimg) {
-    Write-Host ""
-    Write-Body "oscdimg not found -- installing the latest version via winget..."
-    if (Get-Command 'winget.exe' -ErrorAction SilentlyContinue) {
-        & winget.exe install -e --id Microsoft.OSCDIMG --source winget --accept-package-agreements --accept-source-agreements --disable-interactivity | Out-Host
-        $oscdimg = Find-Oscdimg
-    } else {
-        Write-Warn "winget is not available on this PC."
-    }
-}
-if (-not $oscdimg) {
-    throw "oscdimg.exe not found. Run 'winget install -e --id Microsoft.OSCDIMG' or install the Windows ADK Deployment Tools (https://learn.microsoft.com/windows-hardware/get-started/adk-install), then run this script again."
-}
-Show-Progress "oscdimg.exe found." 100 -Done
+Write-Title "STEP 9 -- Verifying oscdimg.exe..."
+Show-Progress "Checking oscdimg.exe..." 50
+if (-not (Test-UsableFile $oscdimg)) { $oscdimg = Resolve-Oscdimg }
+if (-not $oscdimg) { throw $script:OscdimgMissing }
+Show-Progress "oscdimg.exe ready." 100 -Done
 Write-Body $oscdimg
 
 Write-Title "STEP 10 -- Building output ISO..."
